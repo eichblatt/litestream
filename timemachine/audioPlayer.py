@@ -288,6 +288,7 @@ class AudioPlayer:
         if not "display" in self.callbacks.keys():
             self.callbacks["display"] = lambda x, y: None
         self.DEBUG = debug
+        self.pump_timing = None
         self.PLAY_STATE = play_state_Stopped
         self.sock = None
         self.volume = 0
@@ -307,6 +308,8 @@ class AudioPlayer:
 
         # Size of the chunks of decoded audio that we will send to I2S
         self.ChunkSize = 70 * 1024
+        self.PlayBuffer = bytearray(self.ChunkSize)
+        self.PlayBufferView = memoryview(self.PlayBuffer)
 
         # Create the IS2 output device. Make the rate a silly value so that it won't match when we check in play_chunk
         self.audio_out = I2S(
@@ -938,14 +941,6 @@ class AudioPlayer:
     def decode_chunk(self, timeout=10):
         TimeStart = time.ticks_ms()
         break_reason = 0
-        break_reasons = {
-            0: "Unknown",
-            1: "Out Buffer Full",
-            2: "Timeout",
-            3: "InBuffer Dry",
-            4: "Finished Decoding",
-            5: "No Track Info",
-        }
 
         # No data to decode
         if self.InBuffer.BytesInBuffer == 0:
@@ -1243,6 +1238,7 @@ class AudioPlayer:
                 self.play_chunk()
 
         if self.DEBUG and ((counter > 0) or (break_reason != 1)):
+            break_reasons = ("Unknown", "Out Buffer Full", "Timeout", "InBuffer Dry", "Finished Decoding", "No Track Info")
             print(f"Time {time.ticks_ms()}. Decoded {counter} chunks in ", end="")
             print(f"{time.ticks_diff(time.ticks_ms(), TimeStart)} ms. {break_reasons[break_reason]}", end="")
             if self.consecutive_zeros > 0:
@@ -1373,13 +1369,15 @@ class AudioPlayer:
 
         Offset = self.OutBuffer.get_readPos()
 
-        # Make a memoryview of the output buffer slice.
-        # Not sure why we have to do this instead of slicing the OutBuffer.Buffer memoryview directly.
-        # This should work: outbytes = self.OutBuffer.Buffer[Offset : Offset + BytesToPlay]
-        # Slicing a memoryview creates a new memoryview (which allocates a small amount of memory),
-        # but we are not in an ISR here so it shouldn't matter.
-        # However, we get corrupted audio if we slice the memoryview directly
-        outbytes = memoryview(self.OutBuffer.Bytes[Offset : Offset + BytesToPlay])
+        # Keep volume adjustment separate from queued audio, without allocating a
+        # chunk-sized copy each time. I2SAvailable gates reuse until the prior write completes.
+        timing = self.pump_timing
+        if timing is not None:
+            started = time.ticks_ms()
+        outbytes = self.PlayBufferView[:BytesToPlay]
+        outbytes[:] = self.OutBuffer.Buffer[Offset : Offset + BytesToPlay]
+        if timing is not None:
+            timing["copy"] = max(timing["copy"], time.ticks_diff(time.ticks_ms(), started))
 
         try:
             self.OutBuffer.bytes_wasRead(BytesToPlay)
@@ -1389,10 +1387,18 @@ class AudioPlayer:
             return
 
         # Set the volume
+        if timing is not None:
+            started = time.ticks_ms()
         self.audio_out.shift(buf=outbytes, bits=16, shift=self.volume)
+        if timing is not None:
+            timing["shift"] = max(timing["shift"], time.ticks_diff(time.ticks_ms(), started))
 
         # Write the PCM data to the I2S device. Returns straight away
+        if timing is not None:
+            started = time.ticks_ms()
         numout = self.audio_out.write(outbytes)
+        if timing is not None:
+            timing["write"] = max(timing["write"], time.ticks_diff(time.ticks_ms(), started))
         assert numout == BytesToPlay, "I2S write error"
 
         self.current_track_bytes_played += BytesToPlay
@@ -1411,23 +1417,46 @@ class AudioPlayer:
 
     @micropython.native
     def audio_pump(self):
+        timing = self.pump_timing
+        if timing is not None:
+            started = time.ticks_ms()
         buffer_level_in = self.InBuffer.buffer_level()
         buffer_level_out = self.OutBuffer.buffer_level()
 
         if self.is_stopped():
             return min(buffer_level_in, buffer_level_out)
 
+        if timing is not None:
+            now = time.ticks_ms()
+            other_ms = time.ticks_diff(now, started)
+            started = now
         # Read the next chunk of audio data
         if self.ReadLoopRunning:
             self.read_chunk()
+        if timing is not None:
+            now = time.ticks_ms()
+            timing["read"] = max(timing["read"], time.ticks_diff(now, started))
+            started = now
 
         # Decode the next chunk of audio data
         if self.DecodeLoopRunning:
             buffer_level_out = self.decode_chunk()
+        if timing is not None:
+            now = time.ticks_ms()
+            timing["decode"] = max(timing["decode"], time.ticks_diff(now, started))
+            started = now
 
         # Play the next chunk of audio data
         if self.PlayLoopRunning:
             self.play_chunk()
+        if timing is not None:
+            now = time.ticks_ms()
+            timing["play"] = max(timing["play"], time.ticks_diff(now, started))
+            started = now
 
         buffer_level_in = self.InBuffer.buffer_level()
-        return min(buffer_level_in, buffer_level_out)
+        result = min(buffer_level_in, buffer_level_out)
+        if timing is not None:
+            other_ms += time.ticks_diff(time.ticks_ms(), started)
+            timing["other"] = max(timing["other"], other_ms)
+        return result
