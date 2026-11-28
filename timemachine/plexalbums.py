@@ -13,10 +13,23 @@ COVER_PATH = "/config/plexalbums_cover.jpg"
 PLAYBACK_ICON_SIZE = 16
 STATUS_INTERVAL_MS = 10_000
 HOUSEKEEPING_INTERVAL_MS = 100
+DEBUG_PUMP_TIMING = False
 
 
 def print_player_status(player):
     print("Plex playback:", player)
+    timing = player.pump_timing
+    if isinstance(timing, dict):
+        print(
+            "Plex pump stages: read=%d ms, decode=%d ms, play=%d ms, copy=%d ms, shift=%d ms, write=%d ms, other=%d ms"
+            % tuple(timing[key] for key in ("read", "decode", "play", "copy", "shift", "write", "other"))
+        )
+        for key in timing:
+            timing[key] = 0
+
+
+def print_pump_timing(max_gap_ms, max_pump_ms):
+    print("Plex pump timing: max gap=%d ms, max pump=%d ms" % (max_gap_ms, max_pump_ms))
 
 
 def print_track_url(player):
@@ -332,12 +345,27 @@ def main_loop(browser, player, state, playback):
     last_status_time = None
     last_logged_playlist = None
     last_logged_track = None
+    last_pump_end = None
+    max_gap_ms = 0
+    max_pump_ms = 0
+    pump_timing_enabled = DEBUG_PUMP_TIMING
     was_playing = player.is_playing()
     display_page(browser)
     display_playback_icon(browser, player)
     while True:
+        if pump_timing_enabled:
+            pump_started = time.ticks_ms()
         player.audio_pump()
         now = time.ticks_ms()
+        if pump_timing_enabled:
+            pump_ms = time.ticks_diff(now, pump_started)
+            if pump_ms > max_pump_ms:
+                max_pump_ms = pump_ms
+            if last_pump_end is not None:
+                gap_ms = time.ticks_diff(pump_started, last_pump_end)
+                if gap_ms > max_gap_ms:
+                    max_gap_ms = gap_ms
+            last_pump_end = now
         playing = player.is_playing()
         if playing:
             last_activity_time = now
@@ -500,6 +528,9 @@ def main_loop(browser, player, state, playback):
                 last_logged_track = player.current_track
             if last_status_time is None or time.ticks_diff(now, last_status_time) >= STATUS_INTERVAL_MS:
                 print_player_status(player)
+                if pump_timing_enabled:
+                    print_pump_timing(max_gap_ms, max_pump_ms)
+                    max_gap_ms = max_pump_ms = 0
                 last_status_time = now
         work_delay = HOUSEKEEPING_INTERVAL_MS
         for started, interval in (
@@ -553,6 +584,8 @@ def run():
             display_cover_title(playback)
 
     player = audioPlayer.AudioPlayer(callbacks={"display": display_tracks}, debug=False)
+    if DEBUG_PUMP_TIMING:
+        player.pump_timing = {key: 0 for key in ("read", "decode", "play", "copy", "shift", "write", "other")}
     player.set_volume(state.get("volume", 11))
     try:
         main_loop(browser, player, state, playback)

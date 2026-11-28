@@ -1430,6 +1430,13 @@ class AudioPlayer:
             now = time.ticks_ms()
             other_ms = time.ticks_diff(now, started)
             started = now
+        # Feed ready audio before a network read can delay the next I2S write.
+        if self.PlayLoopRunning:
+            self.play_chunk()
+        if timing is not None:
+            now = time.ticks_ms()
+            timing["play"] = max(timing["play"], time.ticks_diff(now, started))
+            started = now
         # Read the next chunk of audio data
         if self.ReadLoopRunning:
             self.read_chunk()
