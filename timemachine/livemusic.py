@@ -116,48 +116,41 @@ def configure(choice):
 
 
 def configure_artists():
-    choices = ["Add Artist", "Remove Artist", "Phish Only", "Dead Only", "Other", "Cancel"]
-    choice = utils.select_option("Select Option", choices)
-    print(f"configure_collection: chose to {choice}")
-    if choice == "Cancel":
-        return
+    choices = ["Add Artist", "Remove Artist", "Phish Only", "Dead Only", "Other", "Continue"]
+    while True:
+        choice = utils.select_option("Artists", choices)
+        print(f"configure_collection: chose to {choice}")
+        if choice in ("Continue", "_CANCEL"):
+            return
 
-    all_collections = []
-    collection_list = get_collection_list()
+        print(f"current collection_list is {get_collection_list()}")
+        if choice == "Add Artist":
+            tm.clear_screen()
+            tm.write("Loading All Artist Names...", 0, 0, pfont_small, tm.YELLOW, show_end=-4)
+            all_collections = []
+            all_collections_dict = get_collection_names_dict()
+            for archive in all_collections_dict.keys():
+                all_collections = all_collections + all_collections_dict[archive]
+            utils.add_list_element(
+                "Artist", all_collections, get_collection_list, append_to_collection_list, reset_on_exit=False
+            )
 
-    print(f"current collection_list is {collection_list}")
-    if choice == "Add Artist":
-        tm.clear_screen()
-        tm.write("Loading All Artist Names...", 0, 0, pfont_small, tm.YELLOW, show_end=-4)
-        all_collections_dict = get_collection_names_dict()
-        for archive in all_collections_dict.keys():
-            all_collections = all_collections + all_collections_dict[archive]
-        utils.add_list_element("Artist", all_collections, get_collection_list, append_to_collection_list)
+        elif choice == "Remove Artist":
+            utils.remove_list_element(get_collection_list, delete_from_collection_list)
 
-    elif choice == "Remove Artist":
-        utils.remove_list_element(get_collection_list, delete_from_collection_list)
-
-    elif choice == "Phish Only":
-        set_collection_list(["Phish"])
-        utils.reset()
-    elif choice == "Dead Only":
-        set_collection_list(["GratefulDead"])
-        utils.reset()
-    elif choice == "Other":
-        other_choices = ["Gizzard Only", "Goose Only", "Dead + Phish", "Cancel"]
-        other_choice = utils.select_option("Select", other_choices)
-        if other_choice == "Gizzard Only":
-            set_collection_list(["KingGizzardAndTheLizardWizard"])
-            utils.reset()
-        if other_choice == "Goose Only":
-            set_collection_list(["GooseBand"])
-            utils.reset()
-        elif other_choice == "Dead + Phish":
-            set_collection_list(["GratefulDead", "Phish"])
-            utils.reset()
-        else:
-            pass
-    return
+        elif choice == "Phish Only":
+            set_collection_list(["Phish"])
+        elif choice == "Dead Only":
+            set_collection_list(["GratefulDead"])
+        elif choice == "Other":
+            other_choices = ["Gizzard Only", "Goose Only", "Dead + Phish", "Cancel"]
+            other_choice = utils.select_option("Select", other_choices)
+            if other_choice == "Gizzard Only":
+                set_collection_list(["KingGizzardAndTheLizardWizard"])
+            elif other_choice == "Goose Only":
+                set_collection_list(["GooseBand"])
+            elif other_choice == "Dead + Phish":
+                set_collection_list(["GratefulDead", "Phish"])
 
 
 def set_date(date):

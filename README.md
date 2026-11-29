@@ -1,6 +1,14 @@
 # litestream
 Time Machine live music streaming for microcontroller
 
+## Live Music Artist Setup
+
+In **Config Menu > Artists**, add or remove artists using **Add Another** or
+**Remove Another** to keep editing. **Finished** returns to the Artists menu,
+as do artist presets. **Continue** (or Stop) from Artists returns to live music
+without rebooting. Changes are saved as you make them. Cancelling an add/remove
+selection returns to Artists without undoing saved changes.
+
 ## Plex Album Browser
 
 The bare-bones `plexalbums` app shares Plex accounts and connection logic with

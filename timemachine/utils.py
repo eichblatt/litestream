@@ -306,36 +306,37 @@ def search_list(message, full_set, current_set, selected_chars=""):
     return choice
 
 
-def add_list_element(message, full_set, callback_get, callback_add):
-    keepGoing = True
+def add_list_element(message, full_set, callback_get, callback_add, reset_on_exit=True):
     reset_required = False
 
-    while keepGoing:
+    while True:
         lis = callback_get()
         elem_to_add = search_list(message, full_set, lis)
-        if elem_to_add != "_CANCEL":
-            callback_add(elem_to_add)
-            reset_required = True
+        if elem_to_add == "_CANCEL":
+            break
+        callback_add(elem_to_add)
+        reset_required = True
         choices = ["Add Another", "Finished"]
         choice2 = select_option("Select", choices)
-        if choice2 == "Finished":
-            keepGoing = False
+        if choice2 in ("Finished", "_CANCEL"):
+            break
 
-    if reset_required:
+    if reset_required and reset_on_exit:
         reset()
 
 
 def remove_list_element(callback_get, callback_remove):
-    keepGoing = True
     lis = callback_get()
-    while keepGoing & (len(lis) > 0):
+    while lis:
         elem_to_remove = select_option("Select", lis + ["_CANCEL"])
-        lis = [x for x in lis if not x == elem_to_remove]
+        if elem_to_remove == "_CANCEL":
+            break
+        callback_remove(elem_to_remove)
+        lis = callback_get()
         choices = ["Remove Another", "Finished"]
         choice2 = select_option("Select", choices)
-        if choice2 == "Finished":
-            keepGoing = False
-        callback_remove(elem_to_remove)
+        if choice2 in ("Finished", "_CANCEL"):
+            break
 
 
 def qr_code(message, startpos=(0, 0), pixel_size=2):

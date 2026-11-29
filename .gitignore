@@ -157,3 +157,4 @@ MicropythonFirmware/latest/flashfiles.zip*
 .vscode/settings.json
 TestPlexAlbums.py
 TestAudioPlayerDecode.py
+/tests/
