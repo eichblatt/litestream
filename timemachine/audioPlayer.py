@@ -289,6 +289,7 @@ class AudioPlayer:
             self.callbacks["display"] = lambda x, y: None
         self.DEBUG = debug
         self.pump_timing = None
+        self.read_chunk_size = None
         self.PLAY_STATE = play_state_Stopped
         self.sock = None
         self.volume = 0
@@ -308,12 +309,13 @@ class AudioPlayer:
 
         # Size of the chunks of decoded audio that we will send to I2S
         self.ChunkSize = 70 * 1024
+        self.I2SBufferSize = 140 * 1024
         self.PlayBuffer = bytearray(self.ChunkSize)
         self.PlayBufferView = memoryview(self.PlayBuffer)
 
         # Create the IS2 output device. Make the rate a silly value so that it won't match when we check in play_chunk
         self.audio_out = I2S(
-            0, sck=sck_pin, ws=ws_pin, sd=sd_pin, mode=I2S.TX, bits=16, format=I2S.STEREO, rate=1, ibuf=self.ChunkSize
+            0, sck=sck_pin, ws=ws_pin, sd=sd_pin, mode=I2S.TX, bits=16, format=I2S.STEREO, rate=1, ibuf=self.I2SBufferSize
         )
 
         # An array to hold packets from the network. As an example, a 96000 bps bitrate is 12kB per second, so a ten second buffer should be about 120kB
@@ -886,6 +888,8 @@ class AudioPlayer:
                         self.handle_end_of_track_read()
                         return
                     BytesAvailable = min(BytesAvailable, remaining)
+                if self.read_chunk_size is not None:
+                    BytesAvailable = min(BytesAvailable, self.read_chunk_size)
                 # We can get an exception here if we pause too long and the underlying socket gets closed
                 try:
                     # Read data into the InBuffer if there new data available. The readinto() will return None if there is no data available, or 0 if the socket is closed
@@ -1317,7 +1321,7 @@ class AudioPlayer:
                     bits=self.PlayInfo[0][2],
                     format=I2S.STEREO if self.PlayInfo[0][0] == 2 else I2S.MONO,
                     rate=self.PlayInfo[0][1],
-                    ibuf=self.ChunkSize,
+                    ibuf=self.I2SBufferSize,
                 )
 
                 # Make the I2S device asyncronous by defining a callback
@@ -1351,7 +1355,7 @@ class AudioPlayer:
                 if BytesToPlay == 0:
                     self.I2SAvailable = True
                     if not self.PlayLoopRunning:
-                        self.stop()
+                        self._drain_and_stop(0)
                     return
 
         # We can get zero bytes to play if the buffer is starved
@@ -1403,11 +1407,20 @@ class AudioPlayer:
 
         self.current_track_bytes_played += BytesToPlay
 
-        # If this is the last chunk of the playlist, let the I2S DMA run out and then stop() so that the screensaver works properly
+        # Drain queued audio before stop() mutes the DAC.
         if not self.PlayLoopRunning:
-            # 500ms is enough for one chunk to play
-            time.sleep_ms(500)
-            self.stop()
+            self._drain_and_stop(BytesToPlay)
+
+    def _drain_and_stop(self, pending_bytes):
+        settings = str(self.audio_out).split(",")
+        bits = int(settings[5].split("=")[1])
+        channels = 2 if int(settings[6].split("=")[1]) == I2S.STEREO else 1
+        rate = int(settings[7].split("=")[1])
+        bytes_per_second = rate * channels * (bits // 8)
+        # The asynchronous final write can still be waiting behind a full I2S buffer.
+        queued_bytes = self.I2SBufferSize + pending_bytes
+        time.sleep_ms((1000 * queued_bytes + bytes_per_second - 1) // bytes_per_second)
+        self.stop()
 
     @micropython.native
     def i2s_callback(self, t):

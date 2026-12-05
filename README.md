@@ -46,6 +46,9 @@ an account removes its library selections from both apps.
   button or knob activity. Playback keeps the idle timer reset.
 - Completing an album or playlist stops playback and rewinds the current
   playlist to its first track, ready for Play/Pause to start it again.
+- During playback, after five seconds without control activity, other controls are checked
+  every 50 ms while Play/Pause and Stop remain checked each audio-pump cycle.
+  Normal polling resumes when activity is detected or playback is paused or stopped.
 
 In Dev Mode, use **Choose App > plexalbums**, or run `import plexalbums;
 plexalbums.run()` on the device. Normal non-dev startup remains `livemusic`.

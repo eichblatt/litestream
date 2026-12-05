@@ -13,7 +13,9 @@ COVER_PATH = "/config/plexalbums_cover.jpg"
 PLAYBACK_ICON_SIZE = 16
 STATUS_INTERVAL_MS = 10_000
 HOUSEKEEPING_INTERVAL_MS = 100
-DEBUG_PUMP_TIMING = False
+CONTROL_IDLE_MS = 5_000
+IDLE_CONTROL_INTERVAL_MS = 50
+DEBUG_PUMP_TIMING = True
 
 
 def print_player_status(player):
@@ -340,6 +342,8 @@ def main_loop(browser, player, state, playback):
     resume_at = None
     last_browse_time = None
     last_activity_time = time.ticks_ms()
+    last_control_time = last_activity_time
+    last_control_scan = last_activity_time
     last_work_time = last_activity_time
     work_delay = 0
     last_status_time = None
@@ -369,6 +373,18 @@ def main_loop(browser, player, state, playback):
         playing = player.is_playing()
         if playing:
             last_activity_time = now
+        # Audio playback keeps the screen awake, but does not count as control activity.
+        if (
+            playing
+            and time.ticks_diff(now, last_control_time) >= CONTROL_IDLE_MS
+            and time.ticks_diff(now, last_control_scan) < IDLE_CONTROL_INTERVAL_MS
+            and buttons[1].value() == button_values[1]
+            and buttons[2].value() == button_values[2]
+            and playing == was_playing
+            and time.ticks_diff(now, last_work_time) < work_delay
+        ):
+            continue
+        last_control_scan = now
         controls_changed = False
         position = 0
         while position < len(knobs):
@@ -383,6 +399,8 @@ def main_loop(browser, player, state, playback):
                     controls_changed = True
                     break
                 position += 1
+        if controls_changed:
+            last_control_time = now
         if not controls_changed and playing == was_playing and time.ticks_diff(now, last_work_time) < work_delay:
             continue
         last_work_time = now
@@ -584,6 +602,7 @@ def run():
             display_cover_title(playback)
 
     player = audioPlayer.AudioPlayer(callbacks={"display": display_tracks}, debug=False)
+    player.read_chunk_size = None
     if DEBUG_PUMP_TIMING:
         player.pump_timing = {key: 0 for key in ("read", "decode", "play", "copy", "shift", "write", "other")}
     player.set_volume(state.get("volume", 11))
