@@ -821,15 +821,21 @@ def get_main_app():
         elif main_app_name == "plexalbums":
             import plexalbums as main_app
     except FirmwareUpdateRequiredException as e:
-        raise e
+        if main_app_name != "classical":
+            raise
+        print("Classical unavailable on this firmware:", e, "-- falling back to livemusic")
+        tm.clear_screen()
+        tm.write(
+            "Classical needs newer firmware.\nUsing live music.\nConfig > Update Firmware",
+            0, 0, tm.pfont_small, tm.YELLOW, show_end=-6,
+        )
+        time.sleep(3)
     except ImportError as e:
         print(e)
-        import livemusic as main_app
     except Exception as e:
-        pass
-    finally:
-        if main_app is None:
-            import livemusic as main_app
+        print("Unable to load app %s: %s" % (main_app_name, e))
+    if main_app is None:
+        import livemusic as main_app
     return main_app
 
 

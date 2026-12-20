@@ -1,6 +1,13 @@
 # litestream
 Time Machine live music streaming for microcontroller
 
+## Firmware Compatibility
+
+If Classical requires firmware features missing from the device, an on-screen
+warning appears and live music opens instead. **Config Menu > Update Firmware**
+remains available. The saved app choice is preserved, so Classical can load
+again after a compatible firmware update.
+
 ## Live Music Artist Setup
 
 In **Config Menu > Artists**, add or remove artists using **Add Another** or
