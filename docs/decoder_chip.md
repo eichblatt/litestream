@@ -57,9 +57,23 @@ sd_pin = Pin(17)  # Serial data output
         bits=bits_per_sample,
         format=I2S.STEREO if channels == 2 else I2S.MONO,
         rate=sample_rate,
-        ibuf=self.ChunkSize,
+        ibuf=self.I2SBufferSize,
     )
 ```
+
+The shared player uses a 140 KiB I2S buffer with separate 70 KiB writes and
+staging storage. At 96 kHz, 16-bit stereo, the I2S buffer has a nominal capacity
+of approximately 373 ms. This buffering is on the microcontroller, not in the DAC; allocation
+headroom and dropout improvements need testing on the device. End-of-playlist
+draining allows time for a full I2S buffer plus the final pending write at the
+active sample format.
+
+Plex Albums uses unrestricted reads, as do other shared-player users: each read
+can fill the available input-buffer space, up to the remaining track length.
+The experimental 32 KiB cap did not eliminate long read stalls and has been
+disabled. During playback only, Plex's idle control polling reduces full scans
+after five seconds without input, while preserving per-pump Play/Pause and Stop checks. Blocking
+network or display work can still delay all controls and audio delivery.
 
 So it appears that the Dac is using pins
 

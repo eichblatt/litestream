@@ -288,6 +288,8 @@ class AudioPlayer:
         if not "display" in self.callbacks.keys():
             self.callbacks["display"] = lambda x, y: None
         self.DEBUG = debug
+        self.pump_timing = None
+        self.read_chunk_size = None
         self.PLAY_STATE = play_state_Stopped
         self.sock = None
         self.volume = 0
@@ -307,10 +309,13 @@ class AudioPlayer:
 
         # Size of the chunks of decoded audio that we will send to I2S
         self.ChunkSize = 70 * 1024
+        self.I2SBufferSize = 140 * 1024
+        self.PlayBuffer = bytearray(self.ChunkSize)
+        self.PlayBufferView = memoryview(self.PlayBuffer)
 
         # Create the IS2 output device. Make the rate a silly value so that it won't match when we check in play_chunk
         self.audio_out = I2S(
-            0, sck=sck_pin, ws=ws_pin, sd=sd_pin, mode=I2S.TX, bits=16, format=I2S.STEREO, rate=1, ibuf=self.ChunkSize
+            0, sck=sck_pin, ws=ws_pin, sd=sd_pin, mode=I2S.TX, bits=16, format=I2S.STEREO, rate=1, ibuf=self.I2SBufferSize
         )
 
         # An array to hold packets from the network. As an example, a 96000 bps bitrate is 12kB per second, so a ten second buffer should be about 120kB
@@ -357,6 +362,8 @@ class AudioPlayer:
         # (this is potentially different to which track we are currently playing. We could be reading ahead of decoding and playing by one or more tracks)
         self.current_track_bytes_read = 0
 
+        self.current_track_length = -1
+
         # The number of bytes the decoder has read from the input buffer. Used to detect the end of track by the decoder
         self.current_track_bytes_decoded_in = 0
 
@@ -380,6 +387,7 @@ class AudioPlayer:
 
         # Used for statistics during debugging
         self.consecutive_zeros = 0
+        self.buffer_underruns = 0
 
         # Remaining source bytes to discard after a decode failure.
         self.skip_track_bytes_remaining = 0
@@ -412,8 +420,15 @@ class AudioPlayer:
                 retstring += (
                     f' Read {bytes}/{length} ({100*ratio:.0f}%) of track {tstat["track_being_read"]}/{tstat["ntracks"]-1}'
                 )
-            retstring += f" InBuffer: {100*self.InBuffer.buffer_level():.0f}%"
-            retstring += f" OutBuffer: {100*self.OutBuffer.buffer_level():.0f}%"
+            retstring += (
+                f" InBuffer: {self.InBuffer.get_bytes_in_buffer()}/{self.InBuffer.BufferSize}"
+                f" ({100*self.InBuffer.buffer_level():.0f}%)"
+            )
+            retstring += (
+                f" OutBuffer: {self.OutBuffer.get_bytes_in_buffer()}/{self.OutBuffer.BufferSize}"
+                f" ({100*self.OutBuffer.buffer_level():.0f}%)"
+            )
+            retstring += f" Underruns: {self.buffer_underruns}"
 
         return retstring
 
@@ -829,6 +844,7 @@ class AudioPlayer:
             print("Warning: Unknown track length - will finalize on EOF")
 
         # Store the end-of-track and format marker for this track (except if we are restarting a track)
+        self.current_track_length = track_length
         pathname = path.split("?", 1)[0]
         is_plex_transcode = "/transcode/universal/start" in pathname.lower()
         if pathname.lower().endswith(".mp3") or is_plex_transcode:
@@ -866,6 +882,14 @@ class AudioPlayer:
         # If there is no socket then we have already read to the end of the playlist
         if self.sock is not None:
             if (BytesAvailable := self.InBuffer.get_write_available()) > 0:
+                if self.current_track_length >= 0:
+                    remaining = self.current_track_length - self.current_track_bytes_read
+                    if remaining <= 0:
+                        self.handle_end_of_track_read()
+                        return
+                    BytesAvailable = min(BytesAvailable, remaining)
+                if self.read_chunk_size is not None:
+                    BytesAvailable = min(BytesAvailable, self.read_chunk_size)
                 # We can get an exception here if we pause too long and the underlying socket gets closed
                 try:
                     # Read data into the InBuffer if there new data available. The readinto() will return None if there is no data available, or 0 if the socket is closed
@@ -882,11 +906,7 @@ class AudioPlayer:
 
                     # We have read to the end of the track (known-length tracks).
                     # Use >= to tolerate socket chunk boundary overshoot.
-                    if (
-                        len(self.TrackInfo) > 0
-                        and self.TrackInfo[-1][0] >= 0
-                        and self.current_track_bytes_read >= self.TrackInfo[-1][0]
-                    ):
+                    if self.current_track_length >= 0 and self.current_track_bytes_read >= self.current_track_length:
                         self.handle_end_of_track_read()
                         return
 
@@ -895,8 +915,10 @@ class AudioPlayer:
                         print("Peer close")
                         # For unknown-length streams, EOF is expected. Finalize
                         # this track length so the decode loop can complete.
-                        if len(self.TrackInfo) > 0 and self.TrackInfo[-1][0] < 0:
-                            self.TrackInfo[-1] = (self.current_track_bytes_read, self.TrackInfo[-1][1])
+                        if self.current_track_length < 0:
+                            self.current_track_length = self.current_track_bytes_read
+                            if len(self.TrackInfo) > 0 and self.TrackInfo[-1][0] < 0:
+                                self.TrackInfo[-1] = (self.current_track_bytes_read, self.TrackInfo[-1][1])
                             print(f"Finalized unknown track length at EOF: {self.current_track_bytes_read}")
                             self.handle_end_of_track_read()
                             return
@@ -923,14 +945,6 @@ class AudioPlayer:
     def decode_chunk(self, timeout=10):
         TimeStart = time.ticks_ms()
         break_reason = 0
-        break_reasons = {
-            0: "Unknown",
-            1: "Out Buffer Full",
-            2: "Timeout",
-            3: "InBuffer Dry",
-            4: "Finished Decoding",
-            5: "No Track Info",
-        }
 
         # No data to decode
         if self.InBuffer.BytesInBuffer == 0:
@@ -955,6 +969,8 @@ class AudioPlayer:
 
             # Work out the size of the ID3 tag (if any) at the beginning
             if self.ID3Tag_size == 0:
+                if self.InBuffer.get_read_available() < 10:
+                    return self.OutBuffer.buffer_level()
                 print(f"Track {self.current_track} decode start")
                 self.current_track_bytes_decoded_in = 0
                 self.current_track_bytes_decoded_out = 0
@@ -997,6 +1013,18 @@ class AudioPlayer:
             self.MP3Decoder.MP3_Close()
             self.VorbisDecoder.Vorbis_Close()
 
+            InBytesAvailable = self.InBuffer.get_read_available()
+            pos = self.InBuffer.get_readPos()
+            if self.TrackInfo[0][0] >= 0:
+                InBytesAvailable = min(InBytesAvailable, self.TrackInfo[0][0] - self.current_track_bytes_decoded_in)
+            print(
+                "Decoder input:",
+                self.TrackInfo[0][0],
+                self.current_track_bytes_decoded_in,
+                InBytesAvailable,
+                bytes(self.InBuffer.Buffer[pos : pos + min(16, InBytesAvailable)]),
+            )
+
             # Init (allocate memory) and Start (look for sync word) the correct decoder
             if self.TrackInfo[0][1] == format_MP3:
                 if self.MP3Decoder.MP3_Init():
@@ -1004,18 +1032,14 @@ class AudioPlayer:
                 else:
                     raise RuntimeError("MP3 decoder Init failed")
 
-                FoundSyncWordAt = self.MP3Decoder.MP3_Start(
-                    self.InBuffer.Buffer[self.InBuffer.get_readPos() :], self.InBuffer.get_read_available()
-                )
+                FoundSyncWordAt = self.MP3Decoder.MP3_Start(self.InBuffer.Buffer[pos:], InBytesAvailable)
             elif self.TrackInfo[0][1] == format_Vorbis:
                 if self.VorbisDecoder.Vorbis_Init():
                     self.DEBUG and print("Vorbis decoder Init success")
                 else:
                     raise RuntimeError("Vorbis decoder Init failed")
 
-                FoundSyncWordAt = self.VorbisDecoder.Vorbis_Start(
-                    self.InBuffer.Buffer[self.InBuffer.get_readPos() :], self.InBuffer.get_read_available()
-                )
+                FoundSyncWordAt = self.VorbisDecoder.Vorbis_Start(self.InBuffer.Buffer[pos:], InBytesAvailable)
 
             if FoundSyncWordAt >= 0:
                 print("Decoder Start success. Sync word at", FoundSyncWordAt)
@@ -1049,6 +1073,8 @@ class AudioPlayer:
 
             # Note that this can move the read pointer
             InBytesAvailable = self.InBuffer.get_read_available()
+            if self.TrackInfo[0][0] >= 0:
+                InBytesAvailable = min(InBytesAvailable, self.TrackInfo[0][0] - self.current_track_bytes_decoded_in)
 
             # The decoders need at least 4096 bytes. At the end of a track we have to let less through though.
             if InBytesAvailable < 4096:
@@ -1083,16 +1109,29 @@ class AudioPlayer:
                 # This means either that we tried to decode the TAG at the end of the file, or we have a corrupted packet
                 elif Result == -6:
                     if (
-                        self.InBuffer.Bytes[pos] == ord(b"T")
+                        InBytesAvailable >= 3
+                        and self.InBuffer.Bytes[pos] == ord(b"T")
                         and self.InBuffer.Bytes[pos + 1] == ord(b"A")
                         and self.InBuffer.Bytes[pos + 2] == ord(b"G")
                     ):
                         # V1.x ID3 tag at the end. Fixed size of 128 bytes. Skip it.
+                        tag_bytes = 128
+                        if self.TrackInfo[0][0] >= 0:
+                            tag_bytes = min(tag_bytes, self.TrackInfo[0][0] - self.current_track_bytes_decoded_in)
+                        if InBytesAvailable < tag_bytes:
+                            break_reason = 3
+                            break
                         print("Skipping TAG")
-                        self.InBuffer.get_read_available()
-                        self.InBuffer.bytes_wasRead(128)
-                        self.current_track_bytes_decoded_in += 128
+                        self.InBuffer.bytes_wasRead(tag_bytes)
+                        self.current_track_bytes_decoded_in += tag_bytes
                     else:
+                        print(
+                            "MP3 header error:",
+                            self.current_track_bytes_decoded_in,
+                            self.TrackInfo[0][0],
+                            InBytesAvailable,
+                            bytes(self.InBuffer.Buffer[pos : pos + min(16, InBytesAvailable)]),
+                        )
                         self._skip_current_track_after_decode_error("Corrupted packet", Result)
                         break
                     pass
@@ -1203,6 +1242,7 @@ class AudioPlayer:
                 self.play_chunk()
 
         if self.DEBUG and ((counter > 0) or (break_reason != 1)):
+            break_reasons = ("Unknown", "Out Buffer Full", "Timeout", "InBuffer Dry", "Finished Decoding", "No Track Info")
             print(f"Time {time.ticks_ms()}. Decoded {counter} chunks in ", end="")
             print(f"{time.ticks_diff(time.ticks_ms(), TimeStart)} ms. {break_reasons[break_reason]}", end="")
             if self.consecutive_zeros > 0:
@@ -1281,7 +1321,7 @@ class AudioPlayer:
                     bits=self.PlayInfo[0][2],
                     format=I2S.STEREO if self.PlayInfo[0][0] == 2 else I2S.MONO,
                     rate=self.PlayInfo[0][1],
-                    ibuf=self.ChunkSize,
+                    ibuf=self.I2SBufferSize,
                 )
 
                 # Make the I2S device asyncronous by defining a callback
@@ -1303,7 +1343,7 @@ class AudioPlayer:
                 BytesToPlay = self.PlayLength[0] - self.current_track_bytes_played
                 self.PlayLength.pop(0)
 
-                if not self.DecodeLoopRunning:
+                if not self.DecodeLoopRunning and not self.PlayLength:
                     self.PlayLoopRunning = False
                     print("Finished playing playlist")
                     # Don't stop() here as we need to let the play loop run out
@@ -1314,6 +1354,8 @@ class AudioPlayer:
                 # We have a zero length track, so we don't need to play anything
                 if BytesToPlay == 0:
                     self.I2SAvailable = True
+                    if not self.PlayLoopRunning:
+                        self._drain_and_stop(0)
                     return
 
         # We can get zero bytes to play if the buffer is starved
@@ -1321,6 +1363,7 @@ class AudioPlayer:
             # The output buffer can get starved if the network is slow,
             # or if we slow the decoding loop too much (e.g. by writing too much debug output)
             self.DEBUG and print("Play buffer starved")
+            self.buffer_underruns += 1
 
             # Clear this flag to let the decoder re-start the playback loop when the decoder has generated enough data
             self.PlayLoopRunning = False
@@ -1330,13 +1373,15 @@ class AudioPlayer:
 
         Offset = self.OutBuffer.get_readPos()
 
-        # Make a memoryview of the output buffer slice.
-        # Not sure why we have to do this instead of slicing the OutBuffer.Buffer memoryview directly.
-        # This should work: outbytes = self.OutBuffer.Buffer[Offset : Offset + BytesToPlay]
-        # Slicing a memoryview creates a new memoryview (which allocates a small amount of memory),
-        # but we are not in an ISR here so it shouldn't matter.
-        # However, we get corrupted audio if we slice the memoryview directly
-        outbytes = memoryview(self.OutBuffer.Bytes[Offset : Offset + BytesToPlay])
+        # Keep volume adjustment separate from queued audio, without allocating a
+        # chunk-sized copy each time. I2SAvailable gates reuse until the prior write completes.
+        timing = self.pump_timing
+        if timing is not None:
+            started = time.ticks_ms()
+        outbytes = self.PlayBufferView[:BytesToPlay]
+        outbytes[:] = self.OutBuffer.Buffer[Offset : Offset + BytesToPlay]
+        if timing is not None:
+            timing["copy"] = max(timing["copy"], time.ticks_diff(time.ticks_ms(), started))
 
         try:
             self.OutBuffer.bytes_wasRead(BytesToPlay)
@@ -1346,19 +1391,36 @@ class AudioPlayer:
             return
 
         # Set the volume
+        if timing is not None:
+            started = time.ticks_ms()
         self.audio_out.shift(buf=outbytes, bits=16, shift=self.volume)
+        if timing is not None:
+            timing["shift"] = max(timing["shift"], time.ticks_diff(time.ticks_ms(), started))
 
         # Write the PCM data to the I2S device. Returns straight away
+        if timing is not None:
+            started = time.ticks_ms()
         numout = self.audio_out.write(outbytes)
+        if timing is not None:
+            timing["write"] = max(timing["write"], time.ticks_diff(time.ticks_ms(), started))
         assert numout == BytesToPlay, "I2S write error"
 
         self.current_track_bytes_played += BytesToPlay
 
-        # If this is the last chunk of the playlist, let the I2S DMA run out and then stop() so that the screensaver works properly
+        # Drain queued audio before stop() mutes the DAC.
         if not self.PlayLoopRunning:
-            # 500ms is enough for one chunk to play
-            time.sleep_ms(500)
-            self.stop()
+            self._drain_and_stop(BytesToPlay)
+
+    def _drain_and_stop(self, pending_bytes):
+        settings = str(self.audio_out).split(",")
+        bits = int(settings[5].split("=")[1])
+        channels = 2 if int(settings[6].split("=")[1]) == I2S.STEREO else 1
+        rate = int(settings[7].split("=")[1])
+        bytes_per_second = rate * channels * (bits // 8)
+        # The asynchronous final write can still be waiting behind a full I2S buffer.
+        queued_bytes = self.I2SBufferSize + pending_bytes
+        time.sleep_ms((1000 * queued_bytes + bytes_per_second - 1) // bytes_per_second)
+        self.stop()
 
     @micropython.native
     def i2s_callback(self, t):
@@ -1368,23 +1430,53 @@ class AudioPlayer:
 
     @micropython.native
     def audio_pump(self):
+        timing = self.pump_timing
+        if timing is not None:
+            started = time.ticks_ms()
         buffer_level_in = self.InBuffer.buffer_level()
         buffer_level_out = self.OutBuffer.buffer_level()
 
         if self.is_stopped():
             return min(buffer_level_in, buffer_level_out)
 
+        if timing is not None:
+            now = time.ticks_ms()
+            other_ms = time.ticks_diff(now, started)
+            started = now
+        # Feed ready audio before a network read can delay the next I2S write.
+        if self.PlayLoopRunning:
+            self.play_chunk()
+        if timing is not None:
+            now = time.ticks_ms()
+            timing["play"] = max(timing["play"], time.ticks_diff(now, started))
+            started = now
         # Read the next chunk of audio data
         if self.ReadLoopRunning:
             self.read_chunk()
+        if timing is not None:
+            now = time.ticks_ms()
+            timing["read"] = max(timing["read"], time.ticks_diff(now, started))
+            started = now
 
         # Decode the next chunk of audio data
         if self.DecodeLoopRunning:
             buffer_level_out = self.decode_chunk()
+        if timing is not None:
+            now = time.ticks_ms()
+            timing["decode"] = max(timing["decode"], time.ticks_diff(now, started))
+            started = now
 
         # Play the next chunk of audio data
         if self.PlayLoopRunning:
             self.play_chunk()
+        if timing is not None:
+            now = time.ticks_ms()
+            timing["play"] = max(timing["play"], time.ticks_diff(now, started))
+            started = now
 
         buffer_level_in = self.InBuffer.buffer_level()
-        return min(buffer_level_in, buffer_level_out)
+        result = min(buffer_level_in, buffer_level_out)
+        if timing is not None:
+            other_ms += time.ticks_diff(time.ticks_ms(), started)
+            timing["other"] = max(timing["other"], other_ms)
+        return result
