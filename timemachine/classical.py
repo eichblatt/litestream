@@ -20,12 +20,23 @@ import os
 import re
 import time
 
+import utils
+
+try:
+    import AudioDecoder
+    import micropython
+    import asyncio
+except ImportError as error:
+    raise utils.FirmwareUpdateRequiredException("Classical requires newer firmware: %s" % error)
+
+if not hasattr(AudioDecoder, "AAC_Decoder") or not hasattr(micropython, "RingIO"):
+    raise utils.FirmwareUpdateRequiredException("Classical requires AAC_Decoder and micropython.RingIO")
+
 import fonts.NotoSans_bold_18 as pfont_small
 import fonts.NotoSans_24 as pfont_med
 
 import board as tm
 import classical_utils as clu
-import utils
 from classical_utils import Composer, Genre, Work, Category
 from classical_utils import get_performances, get_composer_by_id, get_composers
 from classical_utils import ScreenContext
